@@ -1,0 +1,8 @@
+# build output
+build/
+
+# Checkpoint images hold a copy of a process's memory. With -a they also hold
+# pages of the libraries the process had loaded. Never commit or publish them.
+*.thaw
+*.img
+*.part

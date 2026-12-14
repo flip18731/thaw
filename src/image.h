@@ -18,7 +18,7 @@
 #include <sys/siginfo.h>
 
 #define IMG_MAGIC         "QNXTHAW"
-#define IMG_VERSION       3u
+#define IMG_VERSION       4u
 #define IMG_ARCH_X86_64   1u
 #define IMG_PAGE          4096u
 #define IMG_END_OF_PAGES  (~(uint64_t)0)
@@ -58,6 +58,7 @@ struct img_header {
     uint64_t stop_ns;           /* how long the capture held the process stopped */
     uint64_t saved_pages;       /* number of page records */
     uint64_t mem_total;         /* bytes of address space described by the region table */
+    uint64_t cycles_per_sec;    /* ClockCycles() per second on the machine the process was frozen on */
     uint32_t flags;
     uint32_t cmdline_len;       /* bytes used in cmdline: the arguments, each ended by a 0 byte */
     char     exe[IMG_PATH_MAX];

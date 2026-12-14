@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/states.h>
 #include <sys/storage.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 #include "thaw.h"
 #include "arch.h"
@@ -136,6 +137,24 @@ static void map_memory(struct image *img, int ifd) {
     }
 
     /*
+     * The C library reads the rate of the cycle counter from the system page
+     * once and keeps it; every clock_gettime() is computed from it. On a
+     * machine whose counter runs at another rate, or that measured it
+     * differently at boot, a program that kept the old number would read
+     * clocks that run fast or slow. Copies of the old rate are therefore
+     * replaced by this machine's rate while the pages are loaded. They are
+     * found by their value alone, in any writable page: where the copies sit
+     * cannot be told from the memory map, least of all in a process that has
+     * been thawed before, whose memory is all anonymous. A rate that is a
+     * power of ten is left alone, because 1,000,000,000 is also the number
+     * of nanoseconds in a second and sits in programs for that reason.
+     */
+    uint64_t old_rate = img->h.cycles_per_sec, new_rate = SYSPAGE_ENTRY(qtime)->cycles_per_sec, ten = old_rate;
+    while (ten >= 10 && ten % 10 == 0) ten /= 10;
+    int new_clock = old_rate && old_rate != new_rate, by_value = new_clock && ten != 1;
+    uint32_t rates = 0;
+
+    /*
      * Fill in the saved pages. A locked mutex (and a write-locked read-write
      * lock) stores the id of the thread that owns it, and that id contains
      * part of the process id. Such words are rewritten to the new id on the
@@ -163,6 +182,11 @@ static void map_memory(struct image *img, int ifd) {
         uint32_t *page = (uint32_t *)(uintptr_t)vaddr;
         if (read_full(ifd, page, IMG_PAGE) == -1) fail("the image is cut short");
         if (!(r->prot & PROT_WRITE)) continue;
+        if (by_value) {
+            uint64_t *q = (uint64_t *)(uintptr_t)vaddr;
+            for (unsigned w = 0; w < IMG_PAGE / 8; w++)
+                if (q[w] == old_rate) { q[w] = new_rate; rates++; }
+        }
         for (unsigned w = 0; w < IMG_PAGE / 4; w++) {
             uint32_t v = page[w] & 0x7fffffffu;
             if ((v & ~0xffffu) != oldbits || (v & 0xffffu) == 0 || (int)(v & 0xffffu) > maxtid) continue;
@@ -201,6 +225,13 @@ static void map_memory(struct image *img, int ifd) {
             fail("cannot set the protection of %#llx: %s", (unsigned long long)g->vaddr, strerror(errno));
     }
     tell('I', "memory in place: %llu pages, %u lock owner(s) renamed", (unsigned long long)count, rewritten);
+    if (new_clock && rates)
+        tell('I', "this machine's cycle counter runs at another rate (%llu instead of %llu per second): %u copies of the old "
+                  "rate in the program's memory updated", (unsigned long long)new_rate, (unsigned long long)old_rate, rates);
+    else if (new_clock)
+        tell('W', "this machine's cycle counter runs at another rate (%llu instead of %llu per second) and %s; the program's "
+                  "clocks may run fast or slow", (unsigned long long)new_rate, (unsigned long long)old_rate,
+             by_value ? "no copy of the old rate was found in the program" : "copies of a rate like the old one cannot be told from ordinary numbers");
 }
 
 static void restore_channels(struct image *img) {
@@ -299,11 +330,16 @@ static void restore_descriptors(struct image *img, int base, int force) {
         if (k->coid & _NTO_SIDE_CHANNEL) continue;
         if (k->kind == CON_PATH && k->dup_of < 0) {
             int oflag = ((k->ioflag & ~O_ACCMODE) | ((k->ioflag & O_ACCMODE) - 1)) & ~(O_CREAT | O_TRUNC | O_EXCL | O_NOCTTY | O_CLOEXEC);
-            int fd = open(k->path, oflag);
+            int fd = open(k->path, oflag), created = 0;
             if (fd == -1 && errno == ENOENT && S_ISREG(k->mode) && (oflag & O_ACCMODE) != O_RDONLY) {
                 /* a file the process was writing, on a machine that does not have it yet: start it here */
                 fd = open(k->path, oflag | O_CREAT, k->mode & 0777);
-                if (fd != -1) tell('W', "%s does not exist here; fd %d starts a new, empty file", k->path, k->coid);
+                created = fd != -1;
+                if (created && ((oflag & O_APPEND) || k->offset == 0))
+                    tell('W', "%s does not exist here; fd %d starts a new file", k->path, k->coid);
+                else if (created)
+                    tell('W', "%s does not exist here; fd %d starts a new file at its old position (the first %llu bytes stay empty)",
+                         k->path, k->coid, (unsigned long long)k->offset);
             }
             if (fd == -1) {
                 if (!force) fail("cannot open %s again for fd %d: %s (restore -f goes on without it)", k->path, k->coid, strerror(errno));
@@ -312,7 +348,7 @@ static void restore_descriptors(struct image *img, int base, int force) {
             }
             if (S_ISREG(k->mode)) {
                 struct stat sb;
-                if (fstat(fd, &sb) == 0 && (uint64_t)sb.st_size < k->offset)
+                if (!created && !(oflag & O_APPEND) && fstat(fd, &sb) == 0 && (uint64_t)sb.st_size < k->offset)
                     tell('W', "%s is now shorter (%llu) than the position the process had reached (%llu)", k->path,
                          (unsigned long long)sb.st_size, (unsigned long long)k->offset);
                 lseek(fd, (off_t)k->offset, SEEK_SET);
@@ -735,7 +771,8 @@ int cmd_restore(int argc, char **argv) {
 
     const char *exe = name;
     double ago = (clock_ns(CLOCK_REALTIME) - (double)img.h.frozen_at_ns) / 1e9;
-    note("%s continues as pid %d (was pid %d on %s, frozen %.1f s ago)", exe, (int)child, img.h.pid, img.h.host, ago);
+    if (ago >= 0) note("%s continues as pid %d (was pid %d on %s, frozen %.1f s ago)", exe, (int)child, img.h.pid, img.h.host, ago);
+    else note("%s continues as pid %d (was pid %d on %s; that machine's clock is ahead of this one)", exe, (int)child, img.h.pid, img.h.host);
     if (detach) return 0;
     while (waitpid(child, &st, 0) == -1 && errno == EINTR) ;
     if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);

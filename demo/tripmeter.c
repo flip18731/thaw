@@ -40,6 +40,7 @@ static struct {
     pid_t  pid;
     char   host[64];
     int    moves;
+    double last_gap;            /* seconds without a tick around the last move, by the wall clock */
     char   move_note[200];
     double last_tick_at;        /* wall clock of the previous tick */
 } car = { .lock = PTHREAD_MUTEX_INITIALIZER, .fuel = 68.0 };
@@ -61,8 +62,10 @@ static void drive_one_tick(void) {
 
     if (car.pid && (pid != car.pid || strcmp(host, car.host) != 0)) {
         car.moves++;
-        snprintf(car.move_note, sizeof car.move_note, "%s pid %d  ->  %s pid %d, frozen for %.1f s", car.host,
-                 (int)car.pid, host, (int)pid, now - car.last_tick_at);
+        int n = snprintf(car.move_note, sizeof car.move_note, "%s pid %d -> %s pid %d", car.host, (int)car.pid, host, (int)pid);
+        /* the two readings may come from the clocks of two machines */
+        car.last_gap = now - car.last_tick_at;
+        if (car.last_gap >= 0) snprintf(car.move_note + n, sizeof car.move_note - n, ", frozen for %.1f s", car.last_gap);
     }
     car.pid = pid;
     snprintf(car.host, sizeof car.host, "%s", host);
@@ -158,14 +161,14 @@ int main(int argc, char **argv) {
         if (!fancy) {
             /* not a terminal: one plain line per second */
             if (++frames % 10 == 0)
-                n = snprintf(buf, sizeof buf, "tripmeter host=%s pid=%d ticks=%ld odo=%.3f log=%ld moves=%d\n", car.host,
-                             (int)car.pid, car.ticks, car.odo_km, car.log_lines, car.moves);
+                n = snprintf(buf, sizeof buf, "tripmeter host=%s pid=%d ticks=%ld odo=%.3f log=%ld moves=%d gap=%.2f\n", car.host,
+                             (int)car.pid, car.ticks, car.odo_km, car.log_lines, car.moves, car.last_gap);
         } else {
             bar(b1, car.speed, 160.0);
             bar(b2, car.rpm, 6000.0);
 #define LINE(...) n += snprintf(buf + n, sizeof buf - n, __VA_ARGS__), n += snprintf(buf + n, sizeof buf - n, "\033[K\r\n")
             n += snprintf(buf + n, sizeof buf - n, "\033[H");
-            LINE("\033[7m  TRIPMETER %40s running on %-8s pid %-9d\033[0m", "", car.host, (int)car.pid);
+            LINE("\033[7m  TRIPMETER %30s running on %-8s pid %-9d\033[0m", "", car.host, (int)car.pid);
             LINE(" ");
             LINE("   speed   \033[32m%s\033[0m  %3.0f km/h", b1, car.speed);
             LINE("   rpm     \033[33m%s\033[0m  %4.0f", b2, car.rpm);
@@ -176,8 +179,13 @@ int main(int argc, char **argv) {
             LINE("   log       %s   %ld lines written, last %s", log_path, car.log_lines, car.log_last);
             LINE(" ");
             LINE("   This process started %02ld:%02ld:%02ld ago and has not been restarted since.", s / 3600, s / 60 % 60, s % 60);
-            if (car.moves) LINE("   \033[1;36mIt has been frozen and thawed %d time(s). Last: %s\033[0m", car.moves, car.move_note);
-            else LINE("   It has not been moved yet.");
+            if (car.moves) {
+                LINE("   \033[1;36mIt has been frozen and thawed %d time(s). Last:\033[0m", car.moves);
+                LINE("   \033[1;36m%s\033[0m", car.move_note);
+            } else {
+                LINE("   It has not been moved yet.");
+                LINE(" ");
+            }
             LINE(" ");
 #undef LINE
         }

@@ -11,7 +11,7 @@
 BIN=${1:-$(dirname "$0")}
 W=${2:-/tmp/thaw-tests}
 [ $# -ge 2 ] && shift 2 || shift $#
-TESTS=${*:-"full sync signal fpu cpp heap stdin chain selfcontained keep suspend badimage stress"}
+TESTS=${*:-"full sync signal fpu cpp heap stdin chain selfcontained keep suspend handover pipe badimage stress"}
 THAW=$BIN/thaw
 passed=0
 failed=""
@@ -47,6 +47,10 @@ finish() {            # OUTFILE: end whichever process printed the last line
     pid=$(field "$(last "$1")" pid)
     [ -n "$pid" ] && kill -9 "$pid" 2> /dev/null
     sleep 1
+}
+
+hold() {            # FILE: keep running (and so keep a pipe open) for as long as FILE exists
+    while [ -e "$1" ]; do sleep $TICK; done
 }
 
 healthy() {         # OUTFILE: no line ever reported a failed self-check
@@ -115,15 +119,21 @@ t_heap() {
 # must deliver what arrives on the standard input of "thaw restore".
 t_stdin() {
     : > "$W/stdin.out"
-    (sleep 600 | "$BIN/v_stdin" > "$W/stdin.out" 2>&1) &
-    wait_lines "$W/stdin.out" 3 30 || { why="v_stdin did not start"; return 1; }
-    oldpid=$(field "$(last "$W/stdin.out")" pid)
-    "$THAW" freeze -k -o "$W/stdin.img" "$oldpid" 2>> "$W/log" || { why="freeze failed"; return 1; }
-    n1=$(lines "$W/stdin.out")
-    (sleep 3; echo "hello after the thaw"; sleep 600) | "$THAW" restore "$W/stdin.img" >> "$W/log" 2>&1 &
-    wait_lines "$W/stdin.out" $((n1 + 10)) 40
+    : > "$W/stdin.hold"         # the writers of the two pipes stay for as long as this file exists
+    (hold "$W/stdin.hold" | "$BIN/v_stdin" > "$W/stdin.out" 2>&1) &
     r=0
-    grep -q 'input="hello after the thaw"' "$W/stdin.out" || { why="the blocked read did not get the new input"; r=1; }
+    wait_lines "$W/stdin.out" 3 30 || { why="v_stdin did not start"; r=1; }
+    if [ $r = 0 ]; then
+        oldpid=$(field "$(last "$W/stdin.out")" pid)
+        "$THAW" freeze -k -o "$W/stdin.img" "$oldpid" 2>> "$W/log" || { why="freeze failed"; r=1; }
+    fi
+    if [ $r = 0 ]; then
+        n1=$(lines "$W/stdin.out")
+        (sleep 3; echo "hello after the thaw"; hold "$W/stdin.hold") | "$THAW" restore "$W/stdin.img" >> "$W/log" 2>&1 &
+        wait_lines "$W/stdin.out" $((n1 + 10)) 40
+        grep -q 'input="hello after the thaw"' "$W/stdin.out" || { why="the blocked read did not get the new input"; r=1; }
+    fi
+    rm -f "$W/stdin.hold"
     finish "$W/stdin.out"
     return $r
 }
@@ -178,6 +188,46 @@ t_suspend() {
     [ $r = 0 ] && { wait_lines "$W/full.out" $((n + 3)) 20 || { why="no output after resume"; r=1; }; }
     [ $r = 0 ] && { healthy "$W/full.out" && log_is_continuous "$W/v_full.log" || r=1; }
     finish "$W/full.out"
+    return $r
+}
+
+# The hand-over that cannot lose the process: suspend it, start the copy, and only then end the original.
+t_handover() {
+    start full "$W" || return 1
+    pid=$(field "$(last "$W/full.out")" pid)
+    r=0
+    "$THAW" freeze -s -o "$W/handover.img" "$pid" 2>> "$W/log" || { why="freeze failed"; r=1; }
+    n=$(lines "$W/full.out")
+    if [ $r = 0 ]; then
+        "$THAW" restore "$W/handover.img" >> "$W/log" 2>&1 < /dev/null &
+        wait_lines "$W/full.out" $((n + 3)) 40 || { why="no output from the copy (see $W/log)"; r=1; }
+    fi
+    [ $r = 0 ] && { kill -0 "$pid" 2> /dev/null || { why="the suspended original went away too early"; r=1; }; }
+    [ $r = 0 ] && { "$THAW" resume -k "$pid" 2>> "$W/log" || { why="resume -k failed"; r=1; }; }
+    if [ $r = 0 ] && kill -0 "$pid" 2> /dev/null; then why="the original is still there after resume -k"; r=1; fi
+    newpid=$(field "$(last "$W/full.out")" pid)
+    [ $r = 0 ] && { [ -n "$newpid" ] && [ "$newpid" != "$pid" ] || { why="no new process"; r=1; }; }
+    n=$(lines "$W/full.out")
+    [ $r = 0 ] && { wait_lines "$W/full.out" $((n + 3)) 20 || { why="the copy stopped when the original was ended"; r=1; }; }
+    [ $r = 0 ] && { healthy "$W/full.out" && log_is_continuous "$W/v_full.log" || r=1; }
+    finish "$W/full.out"
+    kill -9 "$pid" 2> /dev/null
+    return $r
+}
+
+# The image never touches a disk: "thaw freeze -o - | thaw restore -".
+t_pipe() {
+    start sync || return 1
+    pid=$(field "$(last "$W/sync.out")" pid)
+    n=$(lines "$W/sync.out")
+    r=0
+    "$THAW" freeze -k -o - "$pid" 2>> "$W/log" | "$THAW" restore -d -  >> "$W/log" 2>&1 ||
+        { why="the pipeline failed (see $W/log)"; r=1; }
+    [ $r = 0 ] && { wait_lines "$W/sync.out" $((n + 3)) 40 || { why="no output after the restore (see $W/log)"; r=1; }; }
+    newpid=$(field "$(last "$W/sync.out")" pid)
+    [ $r = 0 ] && { [ -n "$newpid" ] && [ "$newpid" != "$pid" ] || { why="no new process"; r=1; }; }
+    [ $r = 0 ] && { healthy "$W/sync.out" || r=1; }
+    finish "$W/sync.out"
     return $r
 }
 

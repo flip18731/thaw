@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/states.h>
 #include <sys/storage.h>
+#include <sys/syspage.h>
 #include "thaw.h"
 #include "arch.h"
 
@@ -60,6 +61,9 @@ static void proc_stop(struct capture *c) {
     int e = devctl(c->fd, DCMD_PROC_STOP, &st, sizeof st, 0);
     if (e != EOK) die("cannot stop pid %d: %s", (int)c->pid, strerror(e));
     c->stopped = 1;
+}
+
+static void wait_for_rest(struct capture *c) {
     int last = 0, looks = settle_stopped(c->fd, 0, &last);
     if (looks < 0) warn("a thread of pid %d has not come to rest two seconds after the stop request (%s)", (int)c->pid, state_name(last));
     else if (looks) detail("waited for the threads to come to rest (looked %d more time(s))", looks);
@@ -564,6 +568,7 @@ static void scan_process(struct capture *c) {
     h->pls = pi.pls;
     h->sig_ignore = pi.sig_ignore;
     h->sig_pending = pi.sig_pending;
+    h->cycles_per_sec = SYSPAGE_ENTRY(qtime)->cycles_per_sec;
     snprintf(name, sizeof name, "/proc/%d/exefile", (int)c->pid);
     read_text_file(name, h->exe, sizeof h->exe);
     snprintf(name, sizeof name, "/proc/%d/cmdline", (int)c->pid);
@@ -587,9 +592,10 @@ static void capture(struct capture *c) {
         proc_stop(c);
         t0 = clock_ns(CLOCK_MONOTONIC);
         img->h.frozen_at_ns = clock_ns(CLOCK_REALTIME);
+        scan_channels(c);           /* first: pulses queued now were waiting before the stop; later ones arrive because of it */
+        wait_for_rest(c);
         scan_threads(c);
         scan_connections(c);
-        scan_channels(c);
         if (!bad_moment(c, why, sizeof why)) break;
         if (tries == 40) {
             warn("%s; going ahead anyway (that request is made again after a restore)", why);
@@ -615,17 +621,18 @@ static void capture(struct capture *c) {
         if (!moved) moved = thread_moved(c);
         c->passes = pass;
         if (!moved) break;
-        if (pass > (int)img->h.nthreads + 2 || clock_ns(CLOCK_MONOTONIC) - t0 > 5000000000ull) {
-            warn("thread %d finished a kernel call while the memory was being read, and after %d passes this still happens; "
-                 "the image may repeat or miss that one call", moved, pass);
+        int last = pass > (int)img->h.nthreads + 2 || clock_ns(CLOCK_MONOTONIC) - t0 > 5000000000ull;
+        if (last) warn("thread %d finished a kernel call while the memory was being read, and after %d passes this still happens; "
+                       "the image may repeat or miss one such call", moved, pass);
+        else detail("thread %d finished a kernel call while the memory was being read: reading again", moved);
+        scan_threads(c);
+        scan_connections(c);
+        scan_channels(c);
+        if (last) {                 /* one more pass, taken as it comes */
             c->watch = 0;
             scan_regions(c);
             break;
         }
-        detail("thread %d finished a kernel call while the memory was being read: reading again", moved);
-        scan_threads(c);
-        scan_connections(c);
-        scan_channels(c);
     }
     release_peeks(c);
     img->h.stop_ns = clock_ns(CLOCK_MONOTONIC) - t0;

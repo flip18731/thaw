@@ -28,7 +28,7 @@ All figures are measurements of Thaw itself, under emulation.
 | `scripts/demo.sh`, driven by a script (10:57 to 11:03): `setup`, `run`, `dock`, `look`, `move --cut`, `move`, `look`, `move`, `move --cut`, a move to the machine the program is on, `move --lost`, `look`, settling that by hand, `move`, `look`, `whatif` | Each command did what it should. Both `--cut` moves made no copy, and the original carried on (exit status 1). The three moves went through, and each original was ended only once its copy had added a line to the log (0). The move to the machine the program was on did nothing (2). With the answer thrown away (2), the copy ran on the other machine while the original stayed suspended: `pidin` listed its three threads as stopped, and its log did not grow, until it was ended by hand. `look` showed the same three threads, the same channel and the same 20 ms timer before and after each move. The trip log over both machines: 150 lines, sequence numbers 1 to 150, each once. Nothing of the demo was left running when the terminals were closed |
 | `scripts/demo.sh bench bravo`, three times (11:04 to 11:05), with logs of 1,000, 100,000 and 1,000,000 values | Every continuation equal, digest included, to the complete run with the same next value, in all three runs. Three complete runs against one run, a freeze and three restores: 1,000 values 0.16 to 0.23 s against 0.87 to 1.30 s; 100,000 values 0.85 to 1.13 s against 1.37 to 1.41 s; 1,000,000 values 5.34, 7.08 and 7.50 s against 3.29, 3.79 and 2.80 s. A freeze took 0.15 to 0.27 s, a restore 0.11 to 0.29 s. No other test ran at the time; one virtual machine that is not part of these tests was running on the same host |
 
-What the suite checks is listed in the README. In short: after each
+What the suite checks is listed in [docs/tests.md](docs/tests.md). In short: after each
 freeze-and-restore the program must have a new process id, its counters must
 keep growing, and no status line it ever printed may report a failed
 self-check; `full`, `takeback` and `handover` also require that the
@@ -197,7 +197,7 @@ table).
 4. **The demo program reported being away for 2.5 s when the move took
    0.5 s**, and after the move back for less than no time. A program moved to
    another machine kept computing its clocks with the cycle-counter rate of
-   the first machine (README: clock rate), so they were off by an amount that
+   the first machine (docs/how-it-works.md: clock rate), so they were off by an amount that
    grows with the uptime of the new machine. The restorer now replaces the
    library's copies of the old rate. Which words those are took three
    attempts to get right: see 9 and 14. `test-migrate.sh` sends `v_clock` to
@@ -339,7 +339,7 @@ And the last one, found by the scripted demo run that followed:
     restorer leaves of its stack, and one in the page that it leaves of its
     own C library's data, which is that library's variable for the rate.
     The count was right and the warning was not: nothing uses those words.
-    It is now a detail that `thaw restore -v` prints, and README: limits
+    It is now a detail that `thaw restore -v` prints, and docs/limits.md
     says what the leftovers hold. The words themselves are still there.
 
 And one that a new test found at once, on the morning of 15 Dec:
@@ -364,7 +364,7 @@ And one that a new test found at once, on the morning of 15 Dec:
 - a non-root user
 - processes larger than 8 MB, or with more than 15 threads
 - programs with their own resource managers, sockets or shared memory (these
-  are reported as not carried over, see README: limits)
+  are reported as not carried over, see docs/limits.md)
 - a lock owner id that sits in a register or stack slot at the moment of the
   freeze: the code for it exists, no test hits that window on purpose
 - a connection that really breaks in the middle of a hand-over: the
@@ -384,7 +384,7 @@ And one that a new test found at once, on the morning of 15 Dec:
   no signature
 - a program that keeps a copy of a locked mutex as data: the outside review
   of 15 Dec built one, and Thaw changed the copy in each of three restores
-  (README: limits, lock owners). Thaw's own tests only have words that
+  (docs/limits.md, lock owners). Thaw's own tests only have words that
   nearly look like a held lock and must stay as they are
 - moving between machines with different libraries or CPUs
 - a host that goes to sleep in the middle of a run, other than by accident

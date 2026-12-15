@@ -17,7 +17,7 @@ new process id.
 **[Quick start](#quick-start)** · **[Demo](docs/demo.md)** · **[How it works](docs/how-it-works.md)** · **[Test results](TESTING.md)** · **[Limits](#limits)**
 
 | QNX version | QNX OS 8.0 (SDP 8.0), tested on 8.0.0 |
-|---|---|
+|:---|:---|
 | **Target** | x86_64, tested on the QNX x86_64 QEMU image with two virtual CPUs |
 | **Toolchain** | `qcc` from QNX SDP 8.0 (`gcc_ntox86_64`), GNU make |
 | **Language** | C11, about 2,900 lines, no dependencies beyond the C library |

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <sys/debug.h>
 #include <sys/iomgr.h>
 #include <sys/iomsg.h>
@@ -33,6 +34,7 @@ struct capture {
     pid_t pid;
     int   fd;               /* the process's address space in /proc, opened for control */
     int   stopped;
+    int   held;             /* how many of its threads, in the order of the thread table, we have put on hold */
     int   all;              /* -a: save file-backed memory too */
     int  *peek;             /* per connection: our own duplicate of the descriptor, or -1 */
     int   passes;           /* how often the process had to be read until nothing moved meanwhile */
@@ -65,12 +67,26 @@ static void proc_stop(struct capture *c) {
 
 static void wait_for_rest(struct capture *c) {
     int last = 0, looks = settle_stopped(c->fd, 0, &last);
-    if (looks < 0) warn("a thread of pid %d has not come to rest two seconds after the stop request (%s)", (int)c->pid, state_name(last));
+    if (looks < 0) detail("a thread of pid %d has not come to rest two seconds after the stop request (%s)", (int)c->pid, state_name(last));
     else if (looks) detail("waited for the threads to come to rest (looked %d more time(s))", looks);
 }
 
-static void resume_on_exit(void) { if (active) proc_run(active); }
-static void resume_on_signal(int signo) { if (active) proc_run(active); _exit(128 + signo); }
+/*
+ * Lets the process go as if thaw had never touched it: first the holds thaw
+ * itself has put on its threads, then the debug stop. This is what happens
+ * whenever a freeze ends early, for whatever reason.
+ */
+static void give_back(struct capture *c) {
+    for (int i = 0; i < c->held; i++) {
+        int tid = c->img.threads[i].tid;
+        ThreadCtlExt(c->pid, tid, _NTO_TCTL_ONE_THREAD_CONT, (void *)(intptr_t)tid);
+    }
+    c->held = 0;
+    proc_run(c);
+}
+
+static void resume_on_exit(void) { if (active) give_back(active); }
+static void resume_on_signal(int signo) { if (active) give_back(active); _exit(128 + signo); }
 
 /* ---- threads ---- */
 
@@ -96,7 +112,8 @@ static void scan_threads(struct capture *c) {
                 st.tid--;
                 continue;
             }
-            warn("thread %d has not come to rest (%s); it is saved as it is", (int)st.tid, state_name((int)st.state));
+            die("thread %d of pid %d has not come to rest two seconds after the stop (%s), so its registers cannot be relied "
+                "on. Nothing was written and the process carries on", (int)st.tid, (int)c->pid, state_name((int)st.state));
         }
         if (img->h.nthreads == cap) img->threads = xrealloc(img->threads, (cap = cap ? cap * 2 : 16) * sizeof *img->threads);
         struct img_thread *t = &img->threads[img->h.nthreads++];
@@ -612,6 +629,9 @@ static void capture(struct capture *c) {
      * the kernel may have written into memory that was already read. Each
      * thread can do this once, then it is stopped for good; so read again
      * until a pass goes through with every thread as it was at its start.
+     * Only such a pass makes an image. Should there be none after as many
+     * passes as that reasoning allows, the freeze is given up: an image that
+     * may not fit together is worse than none.
      */
     for (int pass = 1;; pass++) {
         scan_process(c);
@@ -621,18 +641,14 @@ static void capture(struct capture *c) {
         if (!moved) moved = thread_moved(c);
         c->passes = pass;
         if (!moved) break;
-        int last = pass > (int)img->h.nthreads + 2 || clock_ns(CLOCK_MONOTONIC) - t0 > 5000000000ull;
-        if (last) warn("thread %d finished a kernel call while the memory was being read, and after %d passes this still happens; "
-                       "the image may repeat or miss one such call", moved, pass);
-        else detail("thread %d finished a kernel call while the memory was being read: reading again", moved);
+        if (pass > (int)img->h.nthreads + 2)
+            die("thread %d finished a kernel call while the memory was being read, and after %d passes that still happens: "
+                "no image that fits together can be taken at this moment. Nothing was written and the process carries on",
+                moved, pass);
+        detail("thread %d finished a kernel call while the memory was being read: reading again", moved);
         scan_threads(c);
         scan_connections(c);
         scan_channels(c);
-        if (last) {                 /* one more pass, taken as it comes */
-            c->watch = 0;
-            scan_regions(c);
-            break;
-        }
     }
     release_peeks(c);
     img->h.stop_ns = clock_ns(CLOCK_MONOTONIC) - t0;
@@ -684,16 +700,39 @@ static void freeze_usage(void) {
          "  -k       end the original process once the image is written\n"
          "  -s       leave the original suspended (thaw resume PID continues it, thaw resume -k PID ends it)\n"
          "  -a       self-contained image: also save memory that is mapped from files\n"
-         "  -n       only report what would be saved and what would be lost\n"
+         "  -n       only report what would be saved and what would be lost (exit status 3 if anything would be)\n"
          "  -v       more detail");
+}
+
+/*
+ * The end of a dry run: one list of what would not come through, whatever
+ * part of the capture noticed it. The exit status says whether there is
+ * anything on it: 0 nothing that Thaw can see, 3 something.
+ */
+static int not_carried_over(const struct image *img) {
+    const char *w;
+    int n = 0;
+    printf("\nnot carried over\n");
+    for (int i = 0; (w = kept_warning(i)); i++, n++) printf("  %s\n", w);
+    for (uint32_t i = 0; i < img->h.nchannels; i++)
+        if (img->channels[i].pulses_queued) {
+            printf("  channel %u: %u pulse(s) that arrived while the process was held are dropped\n", img->channels[i].chid,
+                   img->channels[i].pulses_queued);
+            n++;
+        }
+    if (!n) printf("  nothing that thaw can see (README: limits lists what it cannot)\n");
+    fflush(stdout);
+    return n ? 3 : 0;
 }
 
 /* Has the process ended? (One that only waits to be collected by its parent counts as ended.) */
 static int process_gone(pid_t pid, int look_closer) {
     char path[64];
     procfs_info pi;
-    int gone = 0;
+    int gone = 0, st;
     if (kill(pid, 0) == -1 && errno == ESRCH) return 1;
+    /* A child of ours (the new process of a restore that is given up) waits for us to collect it. */
+    if (waitpid(pid, &st, WNOHANG) == pid) return 1;
     if (!look_closer) return 0;
     snprintf(path, sizeof path, "/proc/%d/as", (int)pid);
     int fd = open(path, O_RDONLY);
@@ -710,7 +749,7 @@ static int process_gone(pid_t pid, int look_closer) {
  * thread heads back to user mode. Nobody may be attached to the process as
  * a debugger at this point, or it would wait for that debugger forever.
  */
-static int end_held_process(pid_t pid, const int *tids, int ntids, int first) {
+int end_held_process(pid_t pid, const int *tids, int ntids, int first) {
     kill(pid, SIGKILL);
     ThreadCtlExt(pid, first, _NTO_TCTL_ONE_THREAD_CONT, (void *)(intptr_t)first);
     for (int waited = 0; waited < 3000; waited++) {
@@ -807,7 +846,7 @@ int cmd_freeze(int argc, char **argv) {
     if (dry) {
         proc_run(&c);
         image_print(&c.img, stdout, verbose);
-        return 0;
+        return not_carried_over(&c.img);
     }
     if (!kill_after && !leave_stopped) proc_run(&c);     /* the original runs on while we write */
 
@@ -821,30 +860,57 @@ int cmd_freeze(int argc, char **argv) {
         outfd = open(tmpname, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (outfd == -1) die("%s: %s", tmpname, strerror(errno));
     }
-    if (image_write(outfd, &c.img) == -1 || (!to_stdout && (fsync(outfd) == -1 || close(outfd) == -1 || rename(tmpname, outname) == -1))) {
-        int e = errno;
-        if (!to_stdout) unlink(tmpname);
-        die("cannot write the image: %s (the process runs on)", strerror(e));
-    }
-
-    uint64_t bytes = sizeof c.img.h + c.img.h.nthreads * sizeof *c.img.threads + c.img.h.nregions * sizeof *c.img.regions +
-                     c.img.h.nconns * sizeof *c.img.conns + c.img.h.nchannels * sizeof *c.img.channels +
-                     c.img.h.ntimers * sizeof *c.img.timers + c.img.npages * sizeof *c.img.pages + 8;
-    const char *after = "it runs on";
-    if (kill_after || leave_stopped) {
+    uint64_t sum = 0;
+    int e = image_write(outfd, &c.img, &sum) == -1 ? (errno ? errno : EIO) : 0;
+    /*
+     * What follows decides who goes on, the original or a copy, and is not
+     * to be cut in two by a signal to thaw: until the image is complete a
+     * failure gives the original back, afterwards nothing does.
+     */
+    sigset_t hold_off, before;
+    sigemptyset(&hold_off);
+    sigaddset(&hold_off, SIGINT);
+    sigaddset(&hold_off, SIGTERM);
+    sigaddset(&hold_off, SIGHUP);
+    sigaddset(&hold_off, SIGPIPE);
+    sigprocmask(SIG_BLOCK, &hold_off, &before);
+    if (!e && (kill_after || leave_stopped)) {
         /*
          * The process must not execute another instruction: anything it did
          * now would happen a second time in the restored process. Its threads
-         * are put on hold before the debug stop is lifted.
+         * are put on hold while the debug stop is still in force, and only
+         * then is the image made complete with its seal. Whoever has a
+         * complete image of this kind therefore knows that the original does
+         * not run. If a thread cannot be held, the image stays without its
+         * seal, so that no restore accepts it, and the process is let go.
          */
-        int held = 1;
         for (uint32_t i = 0; i < c.img.h.nthreads; i++) {
             int tid = c.img.threads[i].tid;
-            if (ThreadCtlExt(c.pid, tid, _NTO_TCTL_ONE_THREAD_HOLD, (void *)(intptr_t)tid) == -1) held = 0;
+            if (ThreadCtlExt(c.pid, tid, _NTO_TCTL_ONE_THREAD_HOLD, (void *)(intptr_t)tid) == -1) {
+                int he = errno;
+                if (!to_stdout) unlink(tmpname);
+                die("cannot hold thread %d of pid %d: %s. The image was left incomplete, so that nothing can be restored "
+                    "from it, and the process carries on", tid, (int)c.pid, strerror(he));
+            }
+            c.held = (int)i + 1;
         }
-        if (!held) warn("could not hold every thread of pid %d: %s", (int)c.pid, strerror(errno));
-        after = kill_after ? "original ended" : "original left suspended (thaw resume PID continues it, thaw resume -k PID ends it)";
     }
+    if (!e && image_seal(outfd, sum) == -1) e = errno ? errno : EIO;
+    if (!e && !to_stdout && (fsync(outfd) == -1 || close(outfd) == -1 || rename(tmpname, outname) == -1)) e = errno;
+    if (e) {
+        if (!to_stdout) unlink(tmpname);
+        die("cannot write the image: %s (the process carries on)", strerror(e));
+    }
+    c.held = 0;         /* the image is complete: from here on the holds are not ours to undo */
+    detail("image checksum %016llx", (unsigned long long)sum);
+
+    uint64_t bytes = sizeof c.img.h + c.img.h.nthreads * sizeof *c.img.threads + c.img.h.nregions * sizeof *c.img.regions +
+                     c.img.h.nconns * sizeof *c.img.conns + c.img.h.nchannels * sizeof *c.img.channels +
+                     c.img.h.ntimers * sizeof *c.img.timers + c.img.npages * sizeof *c.img.pages + 16;
+    const char *after = "it runs on";
+    int result = 0;
+    if (leave_stopped) after = "original left suspended (thaw resume PID continues it, thaw resume -k PID ends it)";
+    if (kill_after) after = "original ended";
     /* The debug stop is lifted and the process let go of completely; held threads stay where they are. */
     proc_run(&c);
     active = NULL;
@@ -857,13 +923,15 @@ int cmd_freeze(int argc, char **argv) {
             if (s != STATE_RUNNING && s != STATE_READY && s != STATE_STOPPED) { first = c.img.threads[i].tid; break; }
         }
         if (end_held_process(c.pid, tids, n, first) == -1) {
-            warn("pid %d has not ended", (int)c.pid);
+            warn("pid %d has not ended. It is on hold and does not run; \"thaw resume -k %d\" tries again", (int)c.pid, (int)c.pid);
             after = "original NOT ended";
+            result = 1;
         }
     }
+    sigprocmask(SIG_SETMASK, &before, NULL);
     if (c.passes > 1) detail("the process was read %d times before a pass went through with no thread moving", c.passes);
     note("froze %s (pid %d): %u thread(s), %s of memory in %llu pages, held for %.1f ms; image %s (%s); %s", exe, (int)c.pid,
          c.img.h.nthreads, fmt_size(c.img.npages * (uint64_t)IMG_PAGE, b1, sizeof b1), (unsigned long long)c.img.npages,
          c.img.h.stop_ns / 1e6, to_stdout ? "on standard output" : outname, fmt_size(bytes, b2, sizeof b2), after);
-    return 0;
+    return result;
 }

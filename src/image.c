@@ -15,7 +15,7 @@
 
 /* ---- writing (buffered, because the destination may be a pipe) ---- */
 
-struct out { int fd; size_t n; int failed; char buf[256 * 1024]; };
+struct out { int fd; size_t n; int failed; uint64_t sum; char buf[256 * 1024]; };
 
 static void out_flush(struct out *o) {
     if (!o->failed && o->n && write_full(o->fd, o->buf, o->n) == -1) o->failed = errno ? errno : EIO;
@@ -24,6 +24,7 @@ static void out_flush(struct out *o) {
 
 static void out_put(struct out *o, const void *data, size_t len) {
     const char *p = data;
+    o->sum = fnv1a(o->sum, data, len);
     while (len && !o->failed) {
         size_t room = sizeof o->buf - o->n, k = len < room ? len : room;
         memcpy(o->buf + o->n, p, k);
@@ -32,10 +33,12 @@ static void out_put(struct out *o, const void *data, size_t len) {
     }
 }
 
-int image_write(int fd, const struct image *img) {
+/* Writes the image up to its last page record; *sum is the checksum that image_seal() has to add. */
+int image_write(int fd, const struct image *img, uint64_t *sum) {
     struct out *o = xcalloc(1, sizeof *o);
     uint64_t end = IMG_END_OF_PAGES;
     o->fd = fd;
+    o->sum = FNV_INIT;
     out_put(o, &img->h, sizeof img->h);
     out_put(o, img->threads, img->h.nthreads * sizeof *img->threads);
     out_put(o, img->regions, img->h.nregions * sizeof *img->regions);
@@ -46,20 +49,27 @@ int image_write(int fd, const struct image *img) {
     out_put(o, &end, sizeof end);
     out_flush(o);
     int err = o->failed;
+    *sum = o->sum;
     free(o);
     if (err) { errno = err; return -1; }
     return 0;
 }
 
+/* The last eight bytes. Only with them is the image complete; a reader refuses one that lacks them. */
+int image_seal(int fd, uint64_t sum) {
+    return write_full(fd, &sum, sizeof sum);
+}
+
 /* ---- reading ---- */
 
-static void *read_table(int fd, uint32_t count, size_t size, char *err, size_t errlen) {
+static void *read_table(int fd, uint32_t count, size_t size, uint64_t *sum, char *err, size_t errlen) {
     void *t = xcalloc(count, size);
     if (count && read_full(fd, t, count * size) == -1) {
         snprintf(err, errlen, "image is cut short");
         free(t);
         return NULL;
     }
+    *sum = fnv1a(*sum, t, count * size);
     return t;
 }
 
@@ -71,6 +81,7 @@ int image_read_tables(int fd, struct image *img, char *err, size_t errlen) {
         snprintf(err, errlen, "not a thaw image");
         return -1;
     }
+    img->sum = fnv1a(FNV_INIT, h, sizeof *h);
     if (h->version != IMG_VERSION || h->header_size != sizeof *h || h->sz_thread != sizeof *img->threads ||
         h->sz_region != sizeof *img->regions || h->sz_conn != sizeof *img->conns ||
         h->sz_channel != sizeof *img->channels || h->sz_timer != sizeof *img->timers) {
@@ -88,11 +99,11 @@ int image_read_tables(int fd, struct image *img, char *err, size_t errlen) {
     }
     h->exe[sizeof h->exe - 1] = h->cmdline[sizeof h->cmdline - 1] = h->host[sizeof h->host - 1] = 0;
     if (h->cmdline_len > sizeof h->cmdline) h->cmdline_len = sizeof h->cmdline;
-    if (!(img->threads = read_table(fd, h->nthreads, sizeof *img->threads, err, errlen)) ||
-        !(img->regions = read_table(fd, h->nregions, sizeof *img->regions, err, errlen)) ||
-        !(img->conns = read_table(fd, h->nconns, sizeof *img->conns, err, errlen)) ||
-        !(img->channels = read_table(fd, h->nchannels, sizeof *img->channels, err, errlen)) ||
-        !(img->timers = read_table(fd, h->ntimers, sizeof *img->timers, err, errlen))) {
+    if (!(img->threads = read_table(fd, h->nthreads, sizeof *img->threads, &img->sum, err, errlen)) ||
+        !(img->regions = read_table(fd, h->nregions, sizeof *img->regions, &img->sum, err, errlen)) ||
+        !(img->conns = read_table(fd, h->nconns, sizeof *img->conns, &img->sum, err, errlen)) ||
+        !(img->channels = read_table(fd, h->nchannels, sizeof *img->channels, &img->sum, err, errlen)) ||
+        !(img->timers = read_table(fd, h->ntimers, sizeof *img->timers, &img->sum, err, errlen))) {
         image_free(img);
         return -1;
     }
@@ -108,6 +119,41 @@ int image_read_tables(int fd, struct image *img, char *err, size_t errlen) {
     for (uint32_t i = 0; i < h->nregions; i++) img->regions[i].path[IMG_PATH_MAX - 1] = 0;
     for (uint32_t i = 0; i < h->nconns; i++) img->conns[i].path[IMG_PATH_MAX - 1] = 0;
     return 0;
+}
+
+/*
+ * Reads what follows the tables, without keeping it, and checks the image
+ * as a whole: every page record is there, and the seal at the end is the
+ * checksum of everything before it. One changed byte anywhere, a missing
+ * end, or an image whose original was never put on hold: all refused here,
+ * before anything is made of the image. On success img->sum is the seal.
+ */
+int image_check_rest(int fd, struct image *img, char *err, size_t errlen) {
+    enum { BATCH = 32 };
+    struct img_page *buf = xcalloc(BATCH, sizeof *buf);
+    uint64_t left = img->h.saved_pages, tail[2], sum = img->sum;
+    int result = -1;
+    while (left) {
+        size_t n = left < BATCH ? (size_t)left : BATCH;
+        if (read_full(fd, buf, n * sizeof *buf) == -1) { snprintf(err, errlen, "image is cut short"); goto out; }
+        for (size_t i = 0; i < n; i++)
+            if (buf[i].vaddr == IMG_END_OF_PAGES || (buf[i].vaddr & (IMG_PAGE - 1))) {
+                snprintf(err, errlen, "image is damaged (%s)", buf[i].vaddr == IMG_END_OF_PAGES ?
+                         "it holds fewer pages than its header says" : "a page record has an impossible address");
+                goto out;
+            }
+        sum = fnv1a(sum, buf, n * sizeof *buf);
+        left -= n;
+    }
+    if (read_full(fd, tail, sizeof tail) == -1) { snprintf(err, errlen, "image is cut short"); goto out; }
+    if (tail[0] != IMG_END_OF_PAGES) { snprintf(err, errlen, "image is damaged (it holds more pages than its header says)"); goto out; }
+    sum = fnv1a(sum, &tail[0], sizeof tail[0]);
+    if (tail[1] != sum) { snprintf(err, errlen, "image is damaged (its checksum does not match its contents)"); goto out; }
+    img->sum = sum;
+    result = 0;
+out:
+    free(buf);
+    return result;
 }
 
 void image_free(struct image *img) {
@@ -269,11 +315,13 @@ int cmd_info(int argc, char **argv) {
         if (opt == 'v') full = 1;
         else return 2;
     }
-    if (optind + 1 != argc) { note("usage: thaw info [-v] FILE"); return 2; }
+    if (optind + 1 != argc) { note("usage: thaw info [-v] FILE|-"); return 2; }
     int fd = strcmp(argv[optind], "-") ? open(argv[optind], O_RDONLY) : STDIN_FILENO;
     if (fd == -1) die("%s: %s", argv[optind], strerror(errno));
-    if (image_read_tables(fd, &img, err, sizeof err) == -1) die("%s: %s", argv[optind], err);
+    if (image_read_tables(fd, &img, err, sizeof err) == -1 || image_check_rest(fd, &img, err, sizeof err) == -1)
+        die("%s: %s", argv[optind], err);
     image_print(&img, stdout, full);
+    printf("\nchecksum  %016llx, and it matches: the image is whole\n", (unsigned long long)img.sum);
     image_free(&img);
     return 0;
 }

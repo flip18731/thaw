@@ -4,8 +4,14 @@
  *
  * Layout: header, then the thread, region, connection, channel and timer
  * tables, then page records (address + one page of data) ended by a record
- * header with address IMG_END_OF_PAGES. Everything is written in host byte
+ * header with address IMG_END_OF_PAGES, then the seal: a 64-bit checksum
+ * (FNV-1a) of every byte before it. Everything is written in host byte
  * order; an image is meant for the same architecture and the same OS build.
+ *
+ * An image without its seal is incomplete and is refused. "thaw freeze -k"
+ * and "-s" write the seal only when the original has been put on hold, so
+ * a complete image of that kind is also the statement that the original
+ * will not run on by itself.
  */
 #ifndef THAW_IMAGE_H
 #define THAW_IMAGE_H
@@ -18,7 +24,7 @@
 #include <sys/siginfo.h>
 
 #define IMG_MAGIC         "QNXTHAW"
-#define IMG_VERSION       4u
+#define IMG_VERSION       5u
 #define IMG_ARCH_X86_64   1u
 #define IMG_PAGE          4096u
 #define IMG_END_OF_PAGES  (~(uint64_t)0)
@@ -136,6 +142,7 @@ struct image {
     struct img_timer   *timers;
     struct img_page    *pages;      /* only filled by freeze */
     size_t              npages, pages_cap;
+    uint64_t            sum;        /* checksum of what has been read of the image so far */
 };
 
 #endif

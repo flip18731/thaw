@@ -16,6 +16,12 @@
 
 int verbose;
 
+/* Every warning is also kept, so that a dry run can list at its end what would not come through. */
+static char kept[32][240];
+static int nkept;
+
+const char *kept_warning(int i) { return i >= 0 && i < nkept ? kept[i] : NULL; }
+
 static void vsay(const char *prefix, const char *fmt, va_list ap) {
     char buf[1024];
     int n = snprintf(buf, sizeof buf, "thaw: %s", prefix);
@@ -26,7 +32,15 @@ static void vsay(const char *prefix, const char *fmt, va_list ap) {
 }
 
 void note(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsay("", fmt, ap); va_end(ap); }
-void warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsay("warning: ", fmt, ap); va_end(ap); }
+void warn(const char *fmt, ...) {
+    va_list ap, aq;
+    va_start(ap, fmt);
+    va_copy(aq, ap);
+    vsay("warning: ", fmt, ap);
+    if (nkept < (int)(sizeof kept / sizeof kept[0])) vsnprintf(kept[nkept++], sizeof kept[0], fmt, aq);
+    va_end(aq);
+    va_end(ap);
+}
 void detail(const char *fmt, ...) {
     if (!verbose) return;
     va_list ap; va_start(ap, fmt); vsay("", fmt, ap); va_end(ap);

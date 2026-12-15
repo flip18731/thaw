@@ -11,7 +11,9 @@
  *
  * The only unusual thing it does is look at its own process id and host
  * name on every tick: when they change although the program never
- * restarted, it has been frozen and thawed, and it says so on screen.
+ * restarted, it has been frozen and thawed, and it says so on screen. It
+ * also says so when it got no tick for a second or more and is still the
+ * same process: then it was held still and let go again.
  *
  *   tripmeter [LOGFILE]          (default /tmp/trip.log)
  */
@@ -39,17 +41,18 @@ static struct {
     char   log_last[96];
     pid_t  pid;
     char   host[64];
-    int    moves;
+    int    moves, holds;
     double last_gap;            /* seconds without a tick around the last move, by the wall clock */
-    char   move_note[200];
+    char   move_note[200], hold_note[80];
     double last_tick_at;        /* wall clock of the previous tick */
+    double last_tick_mono;      /* and the clock that nobody sets: for a pause without a move */
 } car = { .lock = PTHREAD_MUTEX_INITIALIZER, .fuel = 68.0 };
 
 static const char *log_path = "/tmp/trip.log";
 
-static double wall_clock(void) {
+static double clock_s(clockid_t id) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(id, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
@@ -57,7 +60,7 @@ static double wall_clock(void) {
 static void drive_one_tick(void) {
     char host[64] = "?";
     pid_t pid = getpid();
-    double now = wall_clock(), t;
+    double now = clock_s(CLOCK_REALTIME), mono = clock_s(CLOCK_MONOTONIC), t;
     gethostname(host, sizeof host - 1);
 
     if (car.pid && (pid != car.pid || strcmp(host, car.host) != 0)) {
@@ -66,10 +69,14 @@ static void drive_one_tick(void) {
         /* the two readings may come from the clocks of two machines */
         car.last_gap = now - car.last_tick_at;
         if (car.last_gap >= 0) snprintf(car.move_note + n, sizeof car.move_note - n, ", frozen for %.1f s", car.last_gap);
+    } else if (car.pid && mono - car.last_tick_mono >= 1.0) {
+        car.holds++;
+        snprintf(car.hold_note, sizeof car.hold_note, "%.1f s on %s", mono - car.last_tick_mono, host);
     }
     car.pid = pid;
     snprintf(car.host, sizeof car.host, "%s", host);
     car.last_tick_at = now;
+    car.last_tick_mono = mono;
 
     car.ticks++;
     t = car.ticks / (double)TICK_HZ;
@@ -161,8 +168,8 @@ int main(int argc, char **argv) {
         if (!fancy) {
             /* not a terminal: one plain line per second */
             if (++frames % 10 == 0)
-                n = snprintf(buf, sizeof buf, "tripmeter host=%s pid=%d ticks=%ld odo=%.3f log=%ld moves=%d gap=%.2f\n", car.host,
-                             (int)car.pid, car.ticks, car.odo_km, car.log_lines, car.moves, car.last_gap);
+                n = snprintf(buf, sizeof buf, "tripmeter host=%s pid=%d ticks=%ld odo=%.3f log=%ld moves=%d gap=%.2f holds=%d\n",
+                             car.host, (int)car.pid, car.ticks, car.odo_km, car.log_lines, car.moves, car.last_gap, car.holds);
         } else {
             bar(b1, car.speed, 160.0);
             bar(b2, car.rpm, 6000.0);
@@ -186,6 +193,10 @@ int main(int argc, char **argv) {
                 LINE("   It has not been moved yet.");
                 LINE(" ");
             }
+            if (car.holds)
+                LINE("   \033[1;33mHeld still %d time(s) and let go again, the same process. Last: %s\033[0m", car.holds, car.hold_note);
+            else
+                LINE(" ");
             LINE(" ");
 #undef LINE
         }

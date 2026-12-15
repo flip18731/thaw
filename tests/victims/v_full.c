@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
 
     for (;;) {
         char buf[11] = { 0 }, want[11];
-        snprintf(want, sizeof want, "line %04d\n", line);
+        snprintf(want, sizeof want, "line %04u\n", (unsigned)line % 10000u);
         if (read(infd, buf, 10) != 10 || memcmp(buf, want, 10) != 0) fails++;
         line++;
         sigset_t cur;

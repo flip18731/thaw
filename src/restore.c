@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/debug.h>
+#include <sys/elf.h>
 #include <sys/mman.h>
 #include <sys/mman_peer.h>
 #include <sys/neutrino.h>
@@ -60,7 +61,7 @@ static struct park_state park;
 static int status_fd = -1;
 
 static void tell(char kind, const char *fmt, ...) {
-    char buf[600];
+    char buf[900];
     va_list ap;
     buf[0] = kind; buf[1] = ' ';
     va_start(ap, fmt);
@@ -98,7 +99,229 @@ static int own_mappings(struct span *out, int max) {
     return n;
 }
 
-static void map_memory(struct image *img, int ifd) {
+/*
+ * The clock rate.
+ *
+ * The C library computes clock_gettime() from the CPU's cycle counter and
+ * the number of cycles per second, which it reads from the system page once
+ * and then keeps. That number belongs to the machine: on a machine that
+ * counts at another rate, or that measured its rate differently at boot, a
+ * program that kept the old number would read clocks that run fast or slow.
+ * So the copies the library keeps are given this machine's rate.
+ *
+ * Which words those are is not guessed, neither from their value nor from
+ * where they lie. The value is not enough: a program may keep the rate for
+ * purposes of its own. The place is not enough either: the library's
+ * writable memory also holds the pool that the first small malloc() blocks
+ * come from, so part of it is the program's data. A word is the library's
+ * variable if the library says so itself:
+ *
+ *   - its symbol table lists an 8-byte data object at exactly that address
+ *     (the C library exports the variable; it is called __cps), or
+ *   - its own code addresses that word directly (the runtime linker carries
+ *     a private copy of parts of the C library, this variable included, and
+ *     exports nothing of it).
+ *
+ * The image names the file every mapping came from, and each file's own
+ * header, mapped at the start of the object, leads to its code, its data
+ * and its symbol table. Every other word that holds the old rate is the
+ * program's own and stays as it is, unless "restore -c" asks for all of
+ * them to be changed. And if the library cannot be located, or holds the
+ * old rate only in words that it neither declares nor addresses, the
+ * restore is refused rather than done by guessing; "restore -c" is the way
+ * to ask for the guess.
+ */
+enum { RATE_PAGES = 1024, RATE_PROBES = 16 };
+static uint64_t rate_page[RATE_PAGES];      /* pages holding a word equal to the old machine's rate (as many as fit) */
+static uint32_t rate_pages, rate_seen;      /* how many such pages, and how many such words, the image has */
+
+static void look_for_rate(uint64_t vaddr, const void *page, uint64_t old_rate) {
+    const uint64_t *q = page;
+    uint32_t before = rate_seen;
+    for (unsigned w = 0; w < IMG_PAGE / 8; w++) if (q[w] == old_rate) rate_seen++;
+    if (rate_seen == before) return;
+    if (rate_pages < RATE_PAGES) rate_page[rate_pages] = vaddr;
+    rate_pages++;
+}
+
+static int keeps_clock_rate(const char *path) {
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    return !strncmp(name, "libc.so", 7) || !strncmp(name, "ldqnx", 5);
+}
+
+/* An object of the C library as it lies in the new process. */
+struct object {
+    uint64_t bias;                  /* what the addresses in its file have to be moved by */
+    uint64_t code, code_len;        /* its executable segment */
+    const Elf64_Sym *sym;           /* the symbols it exports */
+    uint32_t nsym;
+    uint32_t probes;                /* how often its code has been searched for a reference */
+    uint32_t held;                  /* words of its writable memory that hold the old rate, its own or not */
+};
+
+/* Is [a, a + n) memory of the new process that can be read at this point of the restore? */
+static int readable(const struct image *img, uint64_t a, uint64_t n) {
+    for (uint32_t i = 0; i < img->h.nregions; i++) {
+        const struct img_region *r = &img->regions[i];
+        if (r->kind == REG_SKIP || (r->kind == REG_FILE && !(r->prot & PROT_READ))) continue;
+        if (a >= r->vaddr && n <= r->size && a - r->vaddr <= r->size - n) return 1;
+    }
+    return 0;
+}
+
+/* Finds the object's table of exported symbols through its dynamic section. The table does not say how long
+ * it is; the hash table that goes with it does. */
+static void exported_symbols(const struct image *img, struct object *o, uint64_t dyn, uint64_t dyn_len) {
+    uint64_t symtab = 0, hash = 0, gnu_hash = 0, n = 0;
+    if (!dyn || dyn_len < sizeof(Elf64_Dyn) || !readable(img, dyn, dyn_len)) return;
+    const Elf64_Dyn *d = (const Elf64_Dyn *)(uintptr_t)dyn;
+    for (uint64_t i = 0; i < dyn_len / sizeof *d && d[i].d_tag != 0; i++) {
+        uint64_t tag = (uint64_t)d[i].d_tag, at = d[i].d_un.d_ptr;
+        if (at < o->bias) at += o->bias;        /* an offset, unless the runtime linker has made it an address already */
+        if (tag == (uint64_t)DT_SYMTAB) symtab = at;
+        else if (tag == (uint64_t)DT_HASH) hash = at;
+        else if (tag == (uint64_t)DT_GNU_HASH) gnu_hash = at;
+    }
+    if (!symtab) return;
+    if (hash && readable(img, hash, 8)) n = ((const uint32_t *)(uintptr_t)hash)[1];
+    else if (gnu_hash && readable(img, gnu_hash, 16)) {
+        const uint32_t *g = (const uint32_t *)(uintptr_t)gnu_hash;      /* buckets, first symbol, filter words, shift */
+        uint64_t buckets = gnu_hash + 16 + (uint64_t)g[2] * 8, chains = buckets + (uint64_t)g[0] * 4;
+        uint32_t last = 0;
+        if (g[0] > (1u << 20) || g[2] > (1u << 20) || !readable(img, buckets, (uint64_t)g[0] * 4)) return;
+        for (uint32_t b = 0; b < g[0]; b++) {
+            uint32_t first = ((const uint32_t *)(uintptr_t)buckets)[b];
+            if (first > last) last = first;
+        }
+        if (last >= g[1])                       /* the chain that starts highest ends with the last symbol */
+            for (;; last++) {
+                uint64_t c = chains + (uint64_t)(last - g[1]) * 4;
+                if (last > (1u << 20) || !readable(img, c, 4)) return;
+                if (*(const uint32_t *)(uintptr_t)c & 1) break;
+            }
+        n = last >= g[1] ? (uint64_t)last + 1 : g[1];
+    }
+    if (!n || n > (1u << 20) || !readable(img, symtab, n * sizeof(Elf64_Sym))) return;
+    o->sym = (const Elf64_Sym *)(uintptr_t)symtab;
+    o->nsym = (uint32_t)n;
+}
+
+/* Is the word at `at` a variable of this object: one that it exports, or one that its own code addresses? */
+static int own_variable(struct object *o, uint64_t at) {
+    for (uint32_t i = 0; i < o->nsym; i++) {
+        const Elf64_Sym *s = &o->sym[i];
+        if (ELF64_ST_TYPE(s->st_info) == STT_OBJECT && s->st_shndx != SHN_UNDEF && s->st_size == 8 && o->bias + s->st_value == at)
+            return 1;
+    }
+    if (!o->code_len || o->probes >= RATE_PROBES) return 0;
+    o->probes++;
+    return arch_code_addresses((const uint8_t *)(uintptr_t)o->code, o->code_len, o->code, at);
+}
+
+/* Gives the 8-byte words in [lo, hi) that hold old_rate the new rate, as far as that is writable memory out of
+ * the image and, when an object is given, the word is one of that object's own variables. Returns how many
+ * were changed. */
+static uint32_t change_rate(const struct image *img, uint64_t lo, uint64_t hi, uint64_t old_rate, uint64_t new_rate, struct object *o) {
+    uint32_t hits = 0;
+    for (uint32_t i = 0; i < img->h.nregions; i++) {
+        const struct img_region *g = &img->regions[i];
+        if (g->kind != REG_SAVED || !(g->prot & PROT_WRITE)) continue;
+        uint64_t a = lo > g->vaddr ? lo : g->vaddr, b = hi < g->vaddr + g->size ? hi : g->vaddr + g->size;
+        for (a = (a + 7) & ~(uint64_t)7; a < b && b - a >= 8; a += 8) {
+            uint64_t *w = (uint64_t *)(uintptr_t)a;
+            if (*w != old_rate) continue;
+            if (o) {
+                o->held++;
+                if (!own_variable(o, a)) continue;
+            }
+            *w = new_rate;
+            hits++;
+        }
+    }
+    return hits;
+}
+
+static void fix_clock_rate(const struct image *img, int everywhere) {
+    uint64_t old_rate = img->h.cycles_per_sec, new_rate = SYSPAGE_ENTRY(qtime)->cycles_per_sec, ten = old_rate;
+    uint32_t objects = 0, held = 0, in_library = 0, elsewhere, changed = 0;
+    const char *unclear = NULL;             /* an object that holds the old rate, but in no word that is recognisably its own */
+    if (!old_rate || old_rate == new_rate) return;
+    for (uint32_t i = 0; i < img->h.nregions; i++) {
+        const struct img_region *r = &img->regions[i];
+        if (r->kind == REG_SKIP || r->offset != 0 || r->size < IMG_PAGE || !(r->prot & PROT_READ) || !keeps_clock_rate(r->path)) continue;
+        const Elf64_Ehdr *eh = (const Elf64_Ehdr *)(uintptr_t)r->vaddr;
+        if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+            eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum == 0 || eh->e_phnum > 64 || eh->e_phoff > r->size ||
+            eh->e_phoff + eh->e_phnum * sizeof(Elf64_Phdr) > r->size) continue;
+        const Elf64_Phdr *ph = (const Elf64_Phdr *)(uintptr_t)(r->vaddr + eh->e_phoff);
+        uint64_t first = ~(uint64_t)0;
+        for (unsigned k = 0; k < eh->e_phnum; k++)
+            if (ph[k].p_type == PT_LOAD && ph[k].p_vaddr < first) first = ph[k].p_vaddr;
+        if (first == ~(uint64_t)0) continue;
+        struct object o;
+        uint64_t dyn = 0, dyn_len = 0;
+        memset(&o, 0, sizeof o);
+        o.bias = r->vaddr - (first & ~(uint64_t)(IMG_PAGE - 1));            /* the object's lowest segment is the one mapped here */
+        for (unsigned k = 0; k < eh->e_phnum; k++) {
+            if (ph[k].p_type == PT_DYNAMIC) { dyn = o.bias + ph[k].p_vaddr; dyn_len = ph[k].p_memsz; }
+            if (ph[k].p_type == PT_LOAD && (ph[k].p_flags & PF_X) && !o.code_len && readable(img, o.bias + ph[k].p_vaddr, ph[k].p_filesz)) {
+                o.code = o.bias + ph[k].p_vaddr;
+                o.code_len = ph[k].p_filesz;
+            }
+        }
+        exported_symbols(img, &o, dyn, dyn_len);
+        objects++;
+        uint32_t own = 0;
+        for (unsigned k = 0; k < eh->e_phnum; k++)
+            if (ph[k].p_type == PT_LOAD && (ph[k].p_flags & PF_W) && ph[k].p_memsz <= ((uint64_t)1 << 32))
+                own += change_rate(img, o.bias + ph[k].p_vaddr, o.bias + ph[k].p_vaddr + ph[k].p_memsz, old_rate, new_rate, &o);
+        in_library += own;
+        held += o.held;
+        if (o.held && !own && !unclear) unclear = r->path;
+    }
+    elsewhere = rate_seen > in_library ? rate_seen - in_library : 0;
+    if (!objects && !everywhere)
+        fail("this machine's cycle counter runs at another rate (%llu instead of %llu per second), and the image does not say "
+             "where the C library is: the program is linked statically, or it was restored from a self-contained image "
+             "before. Left alone it would read clocks that run fast or slow here. \"thaw restore -c\" restores it all the same "
+             "and changes every word that holds the old rate", (unsigned long long)new_rate, (unsigned long long)old_rate);
+    if (unclear && !everywhere)
+        fail("this machine's cycle counter runs at another rate (%llu instead of %llu per second), and %s holds the old rate "
+             "only in words that it neither declares as a variable nor addresses in its code: its copy cannot be told from "
+             "the program's data. \"thaw restore -c\" restores the program all the same and changes every word that holds "
+             "the old rate", (unsigned long long)new_rate, (unsigned long long)old_rate, unclear);
+    /* Outside the library a rate that is a power of ten cannot be told from an ordinary number:
+       1,000,000,000 is also the number of nanoseconds in a second. */
+    while (ten >= 10 && ten % 10 == 0) ten /= 10;
+    if (everywhere && elsewhere && ten != 1) {
+        if (rate_pages > RATE_PAGES) changed = change_rate(img, 0, ~(uint64_t)0, old_rate, new_rate, NULL);
+        else for (uint32_t i = 0; i < rate_pages; i++) changed += change_rate(img, rate_page[i], rate_page[i] + IMG_PAGE, old_rate, new_rate, NULL);
+    }
+
+    if (in_library)
+        tell('I', "this machine's cycle counter runs at another rate (%llu instead of %llu per second): %u variable(s) of the "
+                  "C library that held the old rate updated", (unsigned long long)new_rate, (unsigned long long)old_rate, in_library);
+    else
+        tell('W', "this machine's cycle counter runs at another rate (%llu instead of %llu per second), and %s", (unsigned long long)new_rate,
+             (unsigned long long)old_rate, !objects ? "the image does not say where the C library is" :
+             held ? "none of the words in the C library's memory that hold the old rate is a variable of the library" :
+             "the C library holds no copy of the old rate");
+    if (changed)
+        tell('W', "-c: %u word(s) elsewhere in the program that held the old rate %llu now hold %llu", changed,
+             (unsigned long long)old_rate, (unsigned long long)new_rate);
+    else if (everywhere && elsewhere)
+        tell('W', "-c: %u word(s) elsewhere in the program hold %llu, but a rate that is a power of ten cannot be told from an "
+                  "ordinary number: left as they are", elsewhere, (unsigned long long)old_rate);
+    else if (elsewhere)
+        tell('I', "%u other word(s) of the process hold %llu, the cycle-counter rate of the machine it comes from, and are left "
+                  "as they are: data of the program, a value that a function had on its stack, or what an earlier thaw left "
+                  "behind (\"thaw restore -c\" changes them too)", elsewhere, (unsigned long long)old_rate);
+    if (!in_library && !changed)
+        tell('W', "nothing was changed for the new rate: if the program has kept the old one in some form, its clocks run fast or slow");
+}
+
+static void map_memory(struct image *img, int ifd, int everywhere) {
     static struct span own[512];
     int nown = own_mappings(own, 512);
     if (nown <= 0) fail("cannot read my own memory map");
@@ -137,24 +360,6 @@ static void map_memory(struct image *img, int ifd) {
     }
 
     /*
-     * The C library reads the rate of the cycle counter from the system page
-     * once and keeps it; every clock_gettime() is computed from it. On a
-     * machine whose counter runs at another rate, or that measured it
-     * differently at boot, a program that kept the old number would read
-     * clocks that run fast or slow. Copies of the old rate are therefore
-     * replaced by this machine's rate while the pages are loaded. They are
-     * found by their value alone, in any writable page: where the copies sit
-     * cannot be told from the memory map, least of all in a process that has
-     * been thawed before, whose memory is all anonymous. A rate that is a
-     * power of ten is left alone, because 1,000,000,000 is also the number
-     * of nanoseconds in a second and sits in programs for that reason.
-     */
-    uint64_t old_rate = img->h.cycles_per_sec, new_rate = SYSPAGE_ENTRY(qtime)->cycles_per_sec, ten = old_rate;
-    while (ten >= 10 && ten % 10 == 0) ten /= 10;
-    int new_clock = old_rate && old_rate != new_rate, by_value = new_clock && ten != 1;
-    uint32_t rates = 0;
-
-    /*
      * Fill in the saved pages. A locked mutex (and a write-locked read-write
      * lock) stores the id of the thread that owns it, and that id contains
      * part of the process id. Such words are rewritten to the new id on the
@@ -167,10 +372,12 @@ static void map_memory(struct image *img, int ifd) {
     int maxtid = 0;
     for (uint32_t i = 0; i < img->h.nthreads; i++) if (img->threads[i].tid > maxtid) maxtid = img->threads[i].tid;
     const struct img_region *r = NULL;
-    uint64_t count = 0;
+    uint64_t count = 0, sum = img->sum, seal = 0, old_rate = img->h.cycles_per_sec;
+    int new_clock = old_rate && old_rate != SYSPAGE_ENTRY(qtime)->cycles_per_sec;
     for (;; count++) {
         uint64_t vaddr;
         if (read_full(ifd, &vaddr, sizeof vaddr) == -1) fail("the image is cut short");
+        sum = fnv1a(sum, &vaddr, sizeof vaddr);
         if (vaddr == IMG_END_OF_PAGES) break;
         if (!r || vaddr < r->vaddr || vaddr >= r->vaddr + r->size) {
             r = NULL;
@@ -181,12 +388,9 @@ static void map_memory(struct image *img, int ifd) {
         }
         uint32_t *page = (uint32_t *)(uintptr_t)vaddr;
         if (read_full(ifd, page, IMG_PAGE) == -1) fail("the image is cut short");
+        sum = fnv1a(sum, page, IMG_PAGE);
         if (!(r->prot & PROT_WRITE)) continue;
-        if (by_value) {
-            uint64_t *q = (uint64_t *)(uintptr_t)vaddr;
-            for (unsigned w = 0; w < IMG_PAGE / 8; w++)
-                if (q[w] == old_rate) { q[w] = new_rate; rates++; }
-        }
+        if (new_clock) look_for_rate(vaddr, page, old_rate);
         for (unsigned w = 0; w < IMG_PAGE / 4; w++) {
             uint32_t v = page[w] & 0x7fffffffu;
             if ((v & ~0xffffu) != oldbits || (v & 0xffffu) == 0 || (int)(v & 0xffffu) > maxtid) continue;
@@ -218,6 +422,10 @@ static void map_memory(struct image *img, int ifd) {
     }
     if (count != img->h.saved_pages) fail("the image is damaged (%llu of %llu pages)", (unsigned long long)count,
                                           (unsigned long long)img->h.saved_pages);
+    /* The controller has checked the image as a whole already; this is the same check on what was in fact loaded. */
+    if (read_full(ifd, &seal, sizeof seal) == -1) fail("the image is cut short");
+    if (seal != sum) fail("the image is damaged (its checksum does not match its contents)");
+    fix_clock_rate(img, everywhere);
     for (uint32_t i = 0; i < img->h.nregions; i++) {
         const struct img_region *g = &img->regions[i];
         if (g->kind == REG_SAVED && g->prot != (PROT_READ | PROT_WRITE) &&
@@ -225,13 +433,6 @@ static void map_memory(struct image *img, int ifd) {
             fail("cannot set the protection of %#llx: %s", (unsigned long long)g->vaddr, strerror(errno));
     }
     tell('I', "memory in place: %llu pages, %u lock owner(s) renamed", (unsigned long long)count, rewritten);
-    if (new_clock && rates)
-        tell('I', "this machine's cycle counter runs at another rate (%llu instead of %llu per second): %u copies of the old "
-                  "rate in the program's memory updated", (unsigned long long)new_rate, (unsigned long long)old_rate, rates);
-    else if (new_clock)
-        tell('W', "this machine's cycle counter runs at another rate (%llu instead of %llu per second) and %s; the program's "
-                  "clocks may run fast or slow", (unsigned long long)new_rate, (unsigned long long)old_rate,
-             by_value ? "no copy of the old rate was found in the program" : "copies of a rate like the old one cannot be told from ordinary numbers");
 }
 
 static void restore_channels(struct image *img) {
@@ -322,7 +523,9 @@ static void restore_threads(struct image *img) {
 
 /* ---- descriptors, connections, timers ---- */
 
-static void restore_descriptors(struct image *img, int base, int force) {
+/* trial: "restore -n", which builds the process and removes it again before its first instruction. Then
+   nothing may be created and nothing may wait: a missing file is only reported, and a pipe is not waited for. */
+static void restore_descriptors(struct image *img, int base, int force, int trial) {
     int n = img->h.nconns, *tmp = xcalloc(n, sizeof *tmp);
     for (int i = 0; i < n; i++) {
         const struct img_conn *k = &img->conns[i];
@@ -330,7 +533,15 @@ static void restore_descriptors(struct image *img, int base, int force) {
         if (k->coid & _NTO_SIDE_CHANNEL) continue;
         if (k->kind == CON_PATH && k->dup_of < 0) {
             int oflag = ((k->ioflag & ~O_ACCMODE) | ((k->ioflag & O_ACCMODE) - 1)) & ~(O_CREAT | O_TRUNC | O_EXCL | O_NOCTTY | O_CLOEXEC);
-            int fd = open(k->path, oflag), created = 0;
+            int fd = open(k->path, oflag | (trial ? O_NONBLOCK : 0)), created = 0;
+            if (trial && fd == -1 && errno == ENOENT && S_ISREG(k->mode) && (oflag & O_ACCMODE) != O_RDONLY) {
+                tell('W', "%s does not exist here; a restore would start a new file for fd %d", k->path, k->coid);
+                continue;
+            }
+            if (trial && fd == -1 && errno == ENXIO) {
+                tell('W', "%s: a restore would wait at fd %d until a program opens it for reading", k->path, k->coid);
+                continue;
+            }
             if (fd == -1 && errno == ENOENT && S_ISREG(k->mode) && (oflag & O_ACCMODE) != O_RDONLY) {
                 /* a file the process was writing, on a machine that does not have it yet: start it here */
                 fd = open(k->path, oflag | O_CREAT, k->mode & 0777);
@@ -419,7 +630,7 @@ int cmd_inner(const char *request) {
     int used = 0;
     if (sscanf(request, "%d:%15[^:]:%n", &status_fd, flags, &used) < 2 || used == 0) return 2;
     const char *image = request + used;
-    int force = strchr(flags, 'f') != NULL;
+    int force = strchr(flags, 'f') != NULL, everywhere = strchr(flags, 'c') != NULL, trial = strchr(flags, 'n') != NULL;
     int ifd = open(image, O_RDONLY);
     if (ifd == -1) fail("%s: %s", image, strerror(errno));
     if (image_read_tables(ifd, &img, err, sizeof err) == -1) fail("%s", err);
@@ -438,7 +649,7 @@ int cmd_inner(const char *request) {
     close(ifd); ifd = fd;
 
     park.magic = PARK_MAGIC;
-    map_memory(&img, ifd);
+    map_memory(&img, ifd, everywhere);
     close(ifd);
 
     umask((mode_t)img.h.umask);
@@ -457,7 +668,7 @@ int cmd_inner(const char *request) {
     }
     restore_channels(&img);
     restore_threads(&img);
-    restore_descriptors(&img, base, force);
+    restore_descriptors(&img, base, force, trial);
     restore_timers(&img);
     if ((gid_t)img.h.gid != getgid() || (gid_t)img.h.egid != getegid()) (void)!setregid((gid_t)img.h.gid, (gid_t)img.h.egid);
     if ((uid_t)img.h.uid != getuid() || (uid_t)img.h.euid != geteuid()) (void)!setreuid((uid_t)img.h.uid, (uid_t)img.h.euid);
@@ -516,9 +727,13 @@ static int mem_read(int fd, uint64_t addr, void *buf, size_t n) {
     return read(fd, buf, n) == (ssize_t)n ? 0 : -1;
 }
 
-/* An image arriving on a pipe is kept in a file until the restorer has read it. */
+/*
+ * An image arriving on a pipe is kept until the restorer has read it: in
+ * memory (/dev/shmem) if nothing else is asked for, so that it is never
+ * written to a disk.
+ */
 static const char *spool_stdin(void) {
-    const char *dirs[] = { getenv("TMPDIR"), "/tmp", "/dev/shmem", "." };
+    const char *dirs[] = { getenv("TMPDIR"), "/dev/shmem", "/tmp", "." };
     static char buf[64 * 1024];
     int fd = -1;
     for (unsigned i = 0; i < sizeof dirs / sizeof *dirs && fd == -1; i++) {
@@ -528,11 +743,13 @@ static const char *spool_stdin(void) {
     }
     if (fd == -1) die("no place to keep the incoming image: %s", strerror(errno));
     atexit(remove_spool);
+    detail("the incoming image is kept in %s until the process runs", spool_path);
     for (;;) {
         ssize_t r = read(STDIN_FILENO, buf, sizeof buf);
         if (r == 0) break;
         if (r < 0) { if (errno == EINTR) continue; die("reading the image: %s", strerror(errno)); }
-        if (write_full(fd, buf, r) == -1) die("%s: %s", spool_path, strerror(errno));
+        if (write_full(fd, buf, r) == -1)
+            die("%s: %s (TMPDIR names another place to keep an incoming image)", spool_path, strerror(errno));
     }
     close(fd);
     return spool_path;
@@ -542,7 +759,7 @@ static const char *spool_stdin(void) {
 static int start_restorer(const char *self, struct image *img, const char *image, const char *flags, int invert_aslr,
                           uint64_t *park_addr) {
     int p[2], result = -1, nargs = 0;
-    char request[IMG_PATH_MAX + 64], line[700], *args[64];
+    char request[IMG_PATH_MAX + 64], line[1000], *args[64];
     posix_spawnattr_t attr;
     if (pipe(p) == -1) die("pipe: %s", strerror(errno));
     fcntl(p[0], F_SETFD, FD_CLOEXEC);
@@ -631,53 +848,141 @@ static void remove_restorer(int asfd, const struct image *img, uint64_t stack_lo
     if (failed) warn("%d piece(s) of the restorer could not be removed from the new process: %s", failed, strerror(errno));
 }
 
+static void give_up(int asfd, const char *fmt, ...) __attribute__((format(printf, 2, 3), noreturn));
+
 /* What a thread does first in its new life: see arch.h. */
 static void plan_resume(const struct img_thread *t, uint8_t *greg, int asfd) {
     uint8_t code[ARCH_SYSCALL_LEN + 1];
     uint64_t pc = arch_pc(greg);
     if (t->state == STATE_RUNNING || t->state == STATE_READY || t->state == STATE_STOPPED) return;
     if (mem_read(asfd, pc - ARCH_SYSCALL_LEN, code, sizeof code) == -1 || memcmp(code, arch_syscall_insn, ARCH_SYSCALL_LEN) != 0)
-        die("thread %d was blocked (%s) at a place thaw does not understand (pc %#llx)", t->tid, state_name(t->state),
-            (unsigned long long)pc);
+        give_up(asfd, "thread %d was blocked (%s) at a place thaw does not understand (pc %#llx)", t->tid, state_name(t->state),
+                (unsigned long long)pc);
     if (t->state == STATE_CONDVAR && t->syscall == __KER_SYNC_CONDVAR_WAIT) arch_condvar_to_mutex(greg);
     else if (t->state != STATE_NANOSLEEP && t->state < 24 && (t->timeout & (1u << t->state)) && code[ARCH_SYSCALL_LEN] == arch_ret_insn)
         arch_fail(greg, ETIMEDOUT);     /* its timeout cannot be carried over: it expires now */
     else arch_reenter(greg, t->syscall);
 }
 
+/*
+ * Ends the new process without letting it run, the way "freeze -k" ends an
+ * original: every thread on hold, the debugger gone, then the signal (see
+ * end_held_process). A restore that cannot be completed leaves nothing
+ * behind, whatever state the new process had reached.
+ */
+static int scrap(int asfd) {
+    int tids[1024], n = 0, st;
+    if (child <= 0) return 0;
+    if (asfd != -1) {
+        procfs_status ts;
+        procfs_run run;
+        for (pthread_t tid = 1; n < 1024; tid = ts.tid + 1) {
+            memset(&ts, 0, sizeof ts);
+            ts.tid = tid;
+            if (devctl(asfd, DCMD_PROC_TIDSTATUS, &ts, sizeof ts, 0) != EOK || ts.tid < tid) break;
+            tids[n++] = ts.tid;
+        }
+        for (int i = 0; i < n; i++) ThreadCtlExt(child, tids[i], _NTO_TCTL_ONE_THREAD_HOLD, (void *)(intptr_t)tids[i]);
+        memset(&run, 0, sizeof run);
+        devctl(asfd, DCMD_PROC_RUN, &run, sizeof run, 0);       /* lifts our stop, if there is one; the holds stay */
+        close(asfd);
+    }
+    if (n == 0 || end_held_process(child, tids, n, tids[0]) == -1) kill(child, SIGKILL);
+    for (int waited = 0; waited < 2000; waited++) {
+        if (waitpid(child, &st, WNOHANG) != 0) { child = -1; return 0; }
+        usleep(1000);
+    }
+    warn("the unfinished new process %d could not be ended; its threads are on hold and it does not run", (int)child);
+    child = -1;
+    return -1;
+}
+
+static void give_up(int asfd, const char *fmt, ...) {
+    char msg[700];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    scrap(asfd);
+    die("%s", msg);
+}
+
+/* Puts the new process id into a file that appears under its name in one step: a reader never sees half a number. */
+static int publish_pid(const char *pidfile) {
+    char tmp[IMG_PATH_MAX + 8], num[24];
+    int len = snprintf(num, sizeof num, "%d\n", (int)child), ok = 0, e = 0;
+    snprintf(tmp, sizeof tmp, "%.*s.new", IMG_PATH_MAX - 1, pidfile);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd == -1) e = errno;
+    else {
+        ok = write(fd, num, len) == len;
+        ok = close(fd) == 0 && ok;
+        ok = ok && rename(tmp, pidfile) == 0;
+        if (!ok) { e = errno; unlink(tmp); }
+    }
+    if (!ok) {              /* where files cannot be renamed (/dev/shmem): the whole content in one write */
+        fd = open(pidfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd == -1) e = errno;
+        else {
+            ok = write(fd, num, len) == len;
+            ok = close(fd) == 0 && ok;
+            if (!ok) { e = errno; unlink(pidfile); }
+        }
+    }
+    errno = e;
+    return ok ? 0 : -1;
+}
+
 static void restore_usage(void) {
-    note("usage: thaw restore [-dfv] [FILE|-]\n"
+    note("usage: thaw restore [-cdfnv] [-p FILE] [FILE|-]\n"
          "  FILE     the image (\"-\" or nothing: standard input)\n"
-         "  -d       do not wait for the restored process\n"
+         "  -d       do not wait for the restored process. The exit status then says how it went:\n"
+         "           0 the process runs; 1 no process was made, and nothing is left behind\n"
+         "  -n       check only: build the process here, then remove it before its first instruction.\n"
+         "           0 it would run here; 1 it would not, and why\n"
          "  -f       go on when a file the process had open cannot be opened again\n"
+         "  -p FILE  write the new process id to FILE at the moment the process is let run;\n"
+         "           if FILE cannot be written, the process is not started\n"
+         "  -c       on a machine whose cycle counter runs at another rate: change every word of the\n"
+         "           program that holds the old rate, not only the copies the C library keeps\n"
          "  -v       more detail");
 }
 
 int cmd_restore(int argc, char **argv) {
     struct image img;
     char err[160], self[IMG_PATH_MAX], path[64], flags[8] = "-";
-    const char *image;
-    int opt, detach = 0, st;
+    const char *image, *pidfile = NULL, *shown;
+    int opt, detach = 0, trial = 0, st;
     uint64_t park_addr = 0;
     optind = 1;
-    while ((opt = getopt(argc, argv, "dfv")) != -1) {
+    while ((opt = getopt(argc, argv, "cdfnp:v")) != -1) {
         switch (opt) {
+        case 'c': if (!strchr(flags, 'c')) strcat(flags, "c"); break;
         case 'd': detach = 1; break;
-        case 'f': strcat(flags, "f"); break;
+        case 'f': if (!strchr(flags, 'f')) strcat(flags, "f"); break;
+        case 'n': trial = 1; if (!strchr(flags, 'n')) strcat(flags, "n"); break;
+        case 'p': pidfile = optarg; break;
         case 'v': verbose = 1; break;
         default: restore_usage(); return 2;
         }
     }
-    if (optind + 1 < argc) { restore_usage(); return 2; }
-    image = optind < argc ? argv[optind] : "-";
+    if (optind + 1 < argc || (trial && (pidfile || detach))) { restore_usage(); return 2; }
+    image = shown = optind < argc ? argv[optind] : "-";
     if (!strcmp(image, "-")) {
         if (isatty(STDIN_FILENO)) { restore_usage(); return 2; }
         image = spool_stdin();
+        shown = "the image on standard input";
     }
+    /*
+     * Nothing is made of an image that is not whole: all of it is read and
+     * checked against its seal before the first step of the restore.
+     */
     int ifd = open(image, O_RDONLY | O_CLOEXEC);
     if (ifd == -1) die("%s: %s", image, strerror(errno));
-    if (image_read_tables(ifd, &img, err, sizeof err) == -1) die("%s: %s", image, err);
+    if (image_read_tables(ifd, &img, err, sizeof err) == -1 || image_check_rest(ifd, &img, err, sizeof err) == -1)
+        die("%s: %s", shown, err);
     close(ifd);
+    detail("the image is whole (checksum %016llx)", (unsigned long long)img.sum);
 
     ssize_t n = -1;
     int sfd = open("/proc/self/exefile", O_RDONLY);
@@ -702,26 +1007,26 @@ int cmd_restore(int argc, char **argv) {
     remove_link();
     remove_spool();
     if (result == EXIT_CLASH) die("the process's addresses are in use in every new process tried; cannot restore here");
-    if (result != 0) die("restore failed");
+    if (result != 0) die(trial ? "check: it cannot be restored here" : "restore failed");
 
     /* The restorer is parked. Now give its threads their real state. */
     snprintf(path, sizeof path, "/proc/%d/as", (int)child);
-    int asfd = open(path, O_RDWR);
-    if (asfd == -1) die("cannot control the new process: %s", strerror(errno));
+    int asfd = open(path, O_RDWR), e = errno;
+    if (asfd == -1) give_up(-1, "cannot control the new process: %s", strerror(e));
     for (int waited = 0;; waited++) {
         struct park_state ps;
-        if (mem_read(asfd, park_addr, &ps, sizeof ps) == -1 || ps.magic != PARK_MAGIC) die("the new process is not what was expected");
-        if (ps.failed) { kill(child, SIGKILL); die("the new process could not take over the thread-local data"); }
+        if (mem_read(asfd, park_addr, &ps, sizeof ps) == -1 || ps.magic != PARK_MAGIC) give_up(asfd, "the new process is not what was expected");
+        if (ps.failed) give_up(asfd, "the new process could not take over the thread-local data");
         if (ps.parked == img.h.nthreads) break;
-        if (waitpid(child, &st, WNOHANG) == child) die("the new process ended during the restore");
-        if (waited > 20000) { kill(child, SIGKILL); die("the new process did not settle"); }
+        if (waitpid(child, &st, WNOHANG) == child) { child = -1; die("the new process ended during the restore"); }
+        if (waited > 20000) give_up(asfd, "the new process did not settle");
         usleep(1000);
     }
     procfs_status status;
-    int e = devctl(asfd, DCMD_PROC_STOP, &status, sizeof status, 0);
-    if (e != EOK) { kill(child, SIGKILL); die("cannot stop the new process: %s", strerror(e)); }
+    e = devctl(asfd, DCMD_PROC_STOP, &status, sizeof status, 0);
+    if (e != EOK) give_up(asfd, "cannot stop the new process: %s", strerror(e));
     int last = 0, looks = settle_stopped(asfd, 1, &last);
-    if (looks < 0) { kill(child, SIGKILL); die("a thread of the new process does not stop (%s)", state_name(last)); }
+    if (looks < 0) give_up(asfd, "a thread of the new process does not stop (%s)", state_name(last));
     if (looks) detail("waited for the new threads to come to rest (looked %d more time(s))", looks);
 
     uint32_t found = 0;
@@ -732,10 +1037,8 @@ int cmd_restore(int argc, char **argv) {
         if (devctl(asfd, DCMD_PROC_TIDSTATUS, &status, sizeof status, 0) != EOK || status.tid < tid) break;
         struct img_thread *t = NULL;
         for (uint32_t i = 0; i < img.h.nthreads; i++) if (img.threads[i].tid == (int)status.tid) t = &img.threads[i];
-        if (!t || status.state != STATE_STOPPED) {
-            kill(child, SIGKILL);
-            die("thread %d of the new process is not where it should be (%s)", (int)status.tid, state_name(status.state));
-        }
+        if (!t || status.state != STATE_STOPPED)
+            give_up(asfd, "thread %d of the new process is not where it should be (%s)", (int)status.tid, state_name(status.state));
         found++;
         if (status.tid == 1) { stack_lo = status.stkbase; stack_hi = status.stkbase + status.stksize; }
         pthread_t cur = status.tid;
@@ -752,21 +1055,42 @@ int cmd_restore(int argc, char **argv) {
             usleep(1000);
         }
         if (e == EOK && tries) warn("thread %d took its %s only on try %d", t->tid, step, tries + 1);
-        if (e != EOK) {
-            kill(child, SIGKILL);
-            die("cannot load thread %d's registers (%s, %u bytes): %s; the new thread was %s (flags %#x), the frozen one %s at pc %#llx",
-                t->tid, step, step[0] == 'f' ? t->fpreg_len : t->greg_len, strerror(e), state_name(status.state), status.flags,
-                state_name(t->state), (unsigned long long)arch_pc(t->greg));
-        }
+        if (e != EOK)
+            give_up(asfd, "cannot load thread %d's registers (%s, %u bytes): %s; the new thread was %s (flags %#x), the frozen one %s at pc %#llx",
+                    t->tid, step, step[0] == 'f' ? t->fpreg_len : t->greg_len, strerror(e), state_name(status.state), status.flags,
+                    state_name(t->state), (unsigned long long)arch_pc(t->greg));
         if (SchedSet(child, t->tid, t->policy, &t->sched) == -1)
             warn("thread %d keeps a low priority: %s", t->tid, strerror(errno));
     }
-    if (found != img.h.nthreads) { kill(child, SIGKILL); die("the new process has %u of %u threads", found, img.h.nthreads); }
+    if (found != img.h.nthreads) give_up(asfd, "the new process has %u of %u threads", found, img.h.nthreads);
     remove_restorer(asfd, &img, stack_lo, stack_hi);
 
+    /* A check ends here: everything a restore does has been done, except letting the process run. */
+    if (trial) {
+        pid_t made = child;
+        if (scrap(asfd) == -1) die("check: it could be restored here, but the trial process %d could not be ended", (int)made);
+        note("check: %s can be restored here (%u thread(s), %llu pages, every mapped file found and unchanged); "
+             "the trial process %d was removed before its first instruction", name, img.h.nthreads,
+             (unsigned long long)img.h.saved_pages, (int)made);
+        return 0;
+    }
+
+    /*
+     * The process is whole and stands still; all that is left is to let it
+     * run. A process id that is wanted in a file is written now. If that
+     * cannot be done, the process is not started: nobody who waits for the
+     * file is left without it while a copy runs.
+     */
+    if (pidfile && publish_pid(pidfile) == -1) {
+        e = errno;
+        give_up(asfd, "cannot write the process id to %s: %s (the process was not started)", pidfile, strerror(e));
+    }
     procfs_run run;
     memset(&run, 0, sizeof run);
-    if ((e = devctl(asfd, DCMD_PROC_RUN, &run, sizeof run, 0)) != EOK) { kill(child, SIGKILL); die("cannot start the new process: %s", strerror(e)); }
+    if ((e = devctl(asfd, DCMD_PROC_RUN, &run, sizeof run, 0)) != EOK) {
+        if (pidfile) unlink(pidfile);
+        give_up(asfd, "cannot start the new process: %s", strerror(e));
+    }
     close(asfd);
 
     const char *exe = name;

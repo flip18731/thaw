@@ -8,5 +8,5 @@ cd "$(dirname "$0")/.." || exit 1
 . scripts/env.sh
 ARCH=${ARCH:-x86_64}
 make ARCH=$ARCH > /dev/null || exit 1
-tpush build/$ARCH/* tests/run.sh || exit 1
+tpush build/$ARCH/* tests/run.sh examples/bench.sh || exit 1
 tssh "cd $THAW_DIR && ./run.sh $THAW_DIR /tmp/thaw-tests $*"

@@ -21,6 +21,7 @@
 #define THAW_ARCH_H
 
 #include <stdint.h>
+#include <string.h>
 #include <sys/kercalls.h>
 
 #if defined(__X86_64__) || defined(__x86_64__)
@@ -74,6 +75,25 @@ static inline void arch_rename_owner(void *greg, uint32_t old_owner, uint32_t ne
     uint64_t *reg = greg;
     for (int i = 0; i < 15; i++)
         if ((reg[i] & ~(uint64_t)0x80000000u) == old_owner) reg[i] = (reg[i] & 0x80000000u) | new_owner;
+}
+
+/*
+ * Does this code address the data word at `target` directly, the way code
+ * reaches a static variable of its own? On x86_64 that is done relative to
+ * the instruction pointer: a ModRM byte that says so (mod 00, r/m 101), a
+ * 32-bit displacement that counts from the address of the next instruction,
+ * and after it at most an immediate operand of 1, 2 or 4 bytes. `code` is
+ * the code as it lies in memory at address `at`.
+ */
+static inline int arch_code_addresses(const uint8_t *code, uint64_t len, uint64_t at, uint64_t target) {
+    for (uint64_t i = 1; i + 4 <= len; i++) {
+        int32_t disp;
+        if ((code[i - 1] & 0xc7) != 0x05) continue;
+        memcpy(&disp, code + i, sizeof disp);
+        uint64_t next = at + i + 4 + (uint64_t)(int64_t)disp;
+        if (next == target || next + 1 == target || next + 2 == target || next + 4 == target) return 1;
+    }
+    return 0;
 }
 
 #else
